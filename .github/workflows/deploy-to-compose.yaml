@@ -23,6 +23,9 @@ on:
       TS_OAUTH_SECRET:
         description: "The secret of the Tailscale OAuth application"
         required: true
+      SSH_KEY:
+        description: "SSH private key whose public key is in SSH_USER's authorized_keys on the server"
+        required: true
 
 jobs:
   deploy:
@@ -37,21 +40,27 @@ jobs:
           tags: tag:ci
 
       - name: Deploy to Docker Compose
-        env:
-          SSH_HOST: ${{ inputs.SSH_HOST }}
-          SSH_USER: ${{ inputs.SSH_USER }}
-          COMPOSE_PATH: ${{ inputs.COMPOSE_PATH }}
-        run: |
-          ssh -o StrictHostKeyChecking=accept-new "$SSH_USER@$SSH_HOST" "
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ inputs.SSH_HOST }}
+          username: ${{ inputs.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          script: |
             set -e
-            cd $COMPOSE_PATH
-            
-            echo 'Pulling latest images'
+
+            echo "==> [1/5] Entering ${{ inputs.COMPOSE_PATH }}"
+            cd ${{ inputs.COMPOSE_PATH }}
+
+            echo "==> [2/5] Pulling latest images"
             docker compose pull
-            
-            echo 'Starting services'
+
+            echo "==> [3/5] Starting services (waiting up to 60s for running/healthy)"
             docker compose up -d --remove-orphans --wait --wait-timeout 60
-            
-            echo 'Pruning unused images'
+
+            echo "==> [4/5] Pruning unused images"
             docker image prune -f
-          "
+
+            echo "==> [5/5] Current service status"
+            docker compose ps
+
+            echo "==> Deploy completed successfully"
