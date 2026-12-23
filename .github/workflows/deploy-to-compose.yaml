@@ -11,58 +11,12 @@ on:
         description: "SSH username on the target server"
         required: true
         type: string
-      COMPOSE_REPO:
-        description: "GitHub repository containing the Docker Compose files (e.g., owner/vibe-devops)"
-        required: true
-        type: string
       COMPOSE_PATH:
-        description: "Path to the app folder containing the Docker Compose file inside COMPOSE_REPO"
+        description: "Folder on the server containing the compose file (e.g. /opt/apps/my-app)"
         required: true
         type: string
-      DEPLOY_PATH:
-        description: "Destination directory on the target server (e.g., /opt/apps/my-app)"
-        required: true
-        type: string
-      COMPOSE_REF:
-        description: "Branch, tag, or commit SHA of COMPOSE_REPO to checkout"
-        required: false
-        type: string
-        default: "main"
-      COMPOSE_FILE:
-        description: "Optional Docker Compose filename if not using default compose.yaml / docker-compose.yml"
-        required: false
-        type: string
-        default: ""
-      REGISTRY:
-        description: "Container registry hostname for docker login"
-        required: false
-        type: string
-        default: "ghcr.io"
-      REGISTRY_USERNAME:
-        description: "Container registry username (defaults to github.repository_owner)"
-        required: false
-        type: string
-        default: ""
-      TS_TAGS:
-        description: "Tailscale ACL tags for the CI runner"
-        required: false
-        type: string
-        default: "tag:ci"
-      SYNC_EXCLUDES:
-        description: "Extra rsync exclude patterns, one per line (e.g. runtime data folders like 'data/'). Excluded paths are never deleted on the server"
-        required: false
-        type: string
-        default: ""
-      WAIT_TIMEOUT_SECONDS:
-        description: "Max seconds to wait for services to be running/healthy after 'docker compose up'"
-        required: false
-        type: number
-        default: 120
 
     secrets:
-      GH_PAT:
-        description: "GitHub Personal Access Token (for cloning COMPOSE_REPO and logging into GHCR)"
-        required: true
       TS_OAUTH_ID:
         description: "The ID of the Tailscale OAuth application"
         required: true
@@ -75,169 +29,29 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Echo Deployment Info
-        env:
-          COMPOSE_REPO: ${{ inputs.COMPOSE_REPO }}
-          COMPOSE_PATH: ${{ inputs.COMPOSE_PATH }}
-          SSH_HOST: ${{ inputs.SSH_HOST }}
-          DEPLOY_PATH: ${{ inputs.DEPLOY_PATH }}
-        run: |
-          echo "Deploying '${COMPOSE_REPO}/${COMPOSE_PATH}' to '${SSH_HOST}:${DEPLOY_PATH}'"
-
-      - name: Checkout Compose Repository
-        uses: actions/checkout@v5
-        with:
-          repository: ${{ inputs.COMPOSE_REPO }}
-          token: ${{ secrets.GH_PAT }}
-          path: compose-repo
-          ref: ${{ inputs.COMPOSE_REF }}
-
-      - name: Validate Compose Folder
-        env:
-          COMPOSE_REPO: ${{ inputs.COMPOSE_REPO }}
-          COMPOSE_PATH: ${{ inputs.COMPOSE_PATH }}
-        run: |
-          SRC_DIR="compose-repo/${COMPOSE_PATH#/}"
-          SRC_DIR="${SRC_DIR%/}"
-
-          if [ -f "$SRC_DIR" ]; then
-            echo "::error::COMPOSE_PATH ('${COMPOSE_PATH}') points to a file. Please pass the folder path and use COMPOSE_FILE if you need a custom filename."
-            exit 1
-          fi
-
-          if [ ! -d "$SRC_DIR" ]; then
-            echo "::error::Compose folder '${COMPOSE_PATH}' not found in repository '${COMPOSE_REPO}'."
-            exit 1
-          fi
-
-          echo "SRC_DIR=${SRC_DIR}" >> "$GITHUB_ENV"
-
       - name: Connect to Tailscale
         uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-          tags: ${{ inputs.TS_TAGS }}
+          tags: tag:ci
 
-      - name: Sync Compose Folder to Server
+      - name: Deploy to Docker Compose
         env:
           SSH_HOST: ${{ inputs.SSH_HOST }}
           SSH_USER: ${{ inputs.SSH_USER }}
-          DEPLOY_PATH: ${{ inputs.DEPLOY_PATH }}
-          SYNC_EXCLUDES: ${{ inputs.SYNC_EXCLUDES }}
+          COMPOSE_PATH: ${{ inputs.COMPOSE_PATH }}
         run: |
-          set -euo pipefail
-
-          SSH_OPTS=(
-            -o BatchMode=yes
-            -o StrictHostKeyChecking=accept-new
-            -o ConnectTimeout=15
-          )
-
-          RESOLVED_DEPLOY_PATH=$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-            "bash -s -- $(printf '%q' "$DEPLOY_PATH")" <<'EOF'
-          set -euo pipefail
-          TARGET="$1"
-          case "$TARGET" in
-            "~") TARGET="$HOME" ;;
-            "~/"*) TARGET="$HOME/${TARGET#\~/}" ;;
-          esac
-          mkdir -p -- "$TARGET"
-          cd "$TARGET"
-          pwd
-          EOF
-          )
-
-          # Excluded paths are protected from --delete (we never use --delete-excluded),
-          # so server-only files such as env files and runtime data survive the sync.
-          # '*.env' / '*.env.*' cover .env, .env.local, app.env, xfactor.env.local, ...
-          # (rsync's '*' also matches a leading dot).
-          RSYNC_EXCLUDES=(
-            --exclude='*.env'
-            --exclude='*.env.*'
-            --exclude='.git/'
-          )
-          while IFS= read -r pattern; do
-            pattern="${pattern%$'\r'}"
-            [ -n "$pattern" ] && RSYNC_EXCLUDES+=("--exclude=${pattern}")
-          done <<< "$SYNC_EXCLUDES"
-
-          echo "Syncing '${SRC_DIR}/' -> '${SSH_USER}@${SSH_HOST}:${RESOLVED_DEPLOY_PATH}/'..."
-          # --delete removes files that were deleted from the repo (e.g. an old
-          # docker-compose.override.yml that compose would otherwise still auto-load).
-          rsync -avz --protect-args --delete \
-            "${RSYNC_EXCLUDES[@]}" \
-            -e "ssh ${SSH_OPTS[*]}" \
-            "${SRC_DIR}/" \
-            "${SSH_USER}@${SSH_HOST}:${RESOLVED_DEPLOY_PATH}/"
-
-          echo "RESOLVED_DEPLOY_PATH=${RESOLVED_DEPLOY_PATH}" >> "$GITHUB_ENV"
-
-      - name: Pull Images and Deploy with Docker Compose
-        env:
-          SSH_HOST: ${{ inputs.SSH_HOST }}
-          SSH_USER: ${{ inputs.SSH_USER }}
-          COMPOSE_FILE: ${{ inputs.COMPOSE_FILE }}
-          REGISTRY: ${{ inputs.REGISTRY }}
-          REGISTRY_USER: ${{ inputs.REGISTRY_USERNAME || github.repository_owner }}
-          GH_PAT: ${{ secrets.GH_PAT }}
-          WAIT_TIMEOUT: ${{ inputs.WAIT_TIMEOUT_SECONDS }}
-        run: |
-          set -euo pipefail
-
-          SSH_OPTS=(
-            -o BatchMode=yes
-            -o StrictHostKeyChecking=accept-new
-            -o ConnectTimeout=15
-          )
-
-          REMOTE_DOCKER_CONFIG=$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-            'set -e; d=$(mktemp -d); if [ -f "$HOME/.docker/config.json" ]; then cp "$HOME/.docker/config.json" "$d/config.json"; fi; chmod 700 "$d"; printf "%s" "$d"')
-
-          cleanup() {
-            if [ -n "${REMOTE_DOCKER_CONFIG:-}" ] && [ "$REMOTE_DOCKER_CONFIG" != "/" ]; then
-              ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-                "rm -rf -- $(printf '%q' "$REMOTE_DOCKER_CONFIG")" || true
-            fi
-          }
-          trap cleanup EXIT
-
-          echo "Logging in to ${REGISTRY} on ${SSH_HOST}..."
-          printf '%s' "$GH_PAT" | ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-            "DOCKER_CONFIG=$(printf '%q' "$REMOTE_DOCKER_CONFIG") docker login $(printf '%q' "$REGISTRY") -u $(printf '%q' "$REGISTRY_USER") --password-stdin"
-
-          ssh "${SSH_OPTS[@]}" "${SSH_USER}@${SSH_HOST}" \
-            "bash -s -- $(printf '%q ' "$RESOLVED_DEPLOY_PATH" "$COMPOSE_FILE" "$REMOTE_DOCKER_CONFIG" "$WAIT_TIMEOUT")" <<'EOF'
-          set -euo pipefail
-          DEPLOY_PATH="$1"
-          COMPOSE_FILE="$2"
-          export DOCKER_CONFIG="$3"
-          WAIT_TIMEOUT="$4"
-
-          cd "$DEPLOY_PATH"
-
-          COMPOSE_ARGS=()
-          if [ -n "$COMPOSE_FILE" ]; then
-            COMPOSE_ARGS+=(-f "$COMPOSE_FILE")
-          fi
-
-          echo "Pulling latest Docker images..."
-          docker compose "${COMPOSE_ARGS[@]}" pull
-
-          echo "Starting services with Docker Compose (waiting up to ${WAIT_TIMEOUT}s for running/healthy)..."
-          # --wait needs Docker Compose v2.17+; it fails if a service exits or turns unhealthy.
-          if ! docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait --wait-timeout "$WAIT_TIMEOUT"; then
-            echo "::error::Services did not become running/healthy within ${WAIT_TIMEOUT}s."
-            docker compose "${COMPOSE_ARGS[@]}" ps -a || true
-            docker compose "${COMPOSE_ARGS[@]}" logs --tail=100 || true
-            exit 1
-          fi
-
-          echo "Pruning dangling Docker images..."
-          docker image prune -f
-
-          echo "Current service status:"
-          docker compose "${COMPOSE_ARGS[@]}" ps
-          EOF
-
-          echo "Docker Compose deployment completed successfully!"
+          ssh -o StrictHostKeyChecking=accept-new "$SSH_USER@$SSH_HOST" "
+            set -e
+            cd $COMPOSE_PATH
+            
+            echo 'Pulling latest images'
+            docker compose pull
+            
+            echo 'Starting services'
+            docker compose up -d --remove-orphans --wait --wait-timeout 60
+            
+            echo 'Pruning unused images'
+            docker image prune -f
+          "
